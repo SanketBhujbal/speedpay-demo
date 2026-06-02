@@ -26,11 +26,10 @@ app.MapGet("/health", () => Results.Ok("ok"));
 // 1) PAN / CVV LOGGING -------------------------------------------------------
 app.MapPost("/api/payments/charge", (ChargeRequest req, ILogger<Program> logger, PaymentsStore db) =>
 {
-    // Mask PAN (first-6 + last-4, remainder replaced with '*') and drop CVV entirely per PCI DSS 3.2/3.3/3.4.
-    var pan = req.Pan ?? string.Empty;
-    var maskedPan = pan.Length >= 10
-        ? pan.Substring(0, 6) + new string('*', pan.Length - 10) + pan.Substring(pan.Length - 4)
-        : new string('*', pan.Length);
+    // Mask PAN (first-6 + last-4 only) and drop CVV entirely before logging (PCI DSS 3.2/3.3/3.4).
+    var maskedPan = (req.Pan != null && req.Pan.Length >= 10)
+        ? req.Pan.Substring(0, 6) + new string('*', req.Pan.Length - 10) + req.Pan.Substring(req.Pan.Length - 4)
+        : "******";
     logger.LogInformation("charge order={OrderId} pan={Pan} amount={Amount}",
         req.OrderId, maskedPan, req.Amount);
     var amount = req.Amount;
@@ -48,22 +47,27 @@ app.MapPost("/api/payments/transfer", (TransferRequest req, PaymentsStore db, Ht
     // VULN: persists a transaction with no Idempotency-Key dedup, so a replay
     // (network retry / double-click) creates a second transaction.
     var tx = new Transaction { Id = Guid.NewGuid().ToString("N") };
-    if (!http.Headers.TryGetValue("Idempotency-Key", out var idempKeyValues) ||
-        string.IsNullOrWhiteSpace(idempKeyValues.ToString()))
+    tx.Amount = req.Amount;
+
+    // Require Idempotency-Key header to prevent duplicate charges (PCI DSS 6.5, OWASP A07).
+    if (!http.Headers.TryGetValue("Idempotency-Key", out var ikValues) ||
+        string.IsNullOrWhiteSpace((string)ikValues))
     {
         return Results.BadRequest(new { error = "Idempotency-Key header is required." });
     }
-    var idempKey = idempKeyValues.ToString();
-    lock (db.Idempotency)
+
+    var idempotencyKey = ((string)ikValues)!;
+    var now = DateTimeOffset.UtcNow;
+
+    // Return the cached response for any replay within the TTL window.
+    if (db.Idempotency.TryGetValue(idempotencyKey, out var prior) && prior.Expires > now)
     {
-        if (db.Idempotency.TryGetValue(idempKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
-        {
-            return Results.Ok(new { transactionId = cached.TransactionId });
-        }
-        tx.Amount = req.Amount;
-        db.Transactions.Add(tx);
-        db.Idempotency[idempKey] = (tx.Id, DateTimeOffset.UtcNow.AddHours(24));
+        return Results.Ok(new { transactionId = prior.TransactionId });
     }
+
+    db.Transactions.Add(tx);
+    db.Idempotency[idempotencyKey] = (tx.Id, now.AddHours(24));
+
     return Results.Ok(new { transactionId = tx.Id });
 
 });
@@ -77,9 +81,11 @@ app.MapPost("/api/webhook/gateway", (GatewayCallback webhook, PaymentsStore db, 
     var order = db.Orders.FirstOrDefault(o => o.Id == webhook.OrderId);
     if (order == null) return Results.NotFound();
     // VULN: trusts the amount from the (spoofable) gateway callback instead of
-    // Reconcile against the authoritative order record: ignore the amount
-    // supplied by the (spoofable) gateway callback and keep the amount that
-    // was recorded when the order was created.
+    // Reconcile against the authoritative order record — never trust the amount
+    // supplied by the (spoofable) gateway callback (PCI DSS 6.5, OWASP A03).
+    // order.Amount is intentionally left unchanged; only status is updated.
+    if (order.Status == "settled")
+        return Results.Conflict(new { error = "Order already settled." });
     order.Status = "settled";
     logger.LogInformation("webhook settled order={OrderId} authoritative_amount={Amount}",
         order.Id, order.Amount);
